@@ -18,6 +18,49 @@ const (
 	maxOutputSize = 50000
 )
 
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		b.truncated = b.truncated || len(p) > 0
+		return len(p), nil
+	}
+
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = b.truncated || len(p) > 0
+		return len(p), nil
+	}
+
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *cappedBuffer) Len() int {
+	return b.buf.Len()
+}
+
+func (b *cappedBuffer) String(marker string) string {
+	output := b.buf.String()
+	if b.truncated {
+		if output != "" && !strings.HasSuffix(output, "\n") {
+			output += "\n"
+		}
+		output += marker
+	}
+	return output
+}
+
 // BashTool implements shell command execution.
 type BashTool struct{}
 
@@ -63,7 +106,8 @@ func (b *BashTool) Execute(args map[string]any) (string, error) {
 	// Execute command
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
 
-	var stdout, stderr bytes.Buffer
+	stdout := cappedBuffer{limit: maxOutputSize}
+	stderr := cappedBuffer{limit: maxOutputSize}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -74,24 +118,16 @@ func (b *BashTool) Execute(args map[string]any) (string, error) {
 
 	// Add stdout
 	if stdout.Len() > 0 {
-		output := stdout.String()
-		if len(output) > maxOutputSize {
-			output = output[:maxOutputSize] + "\n... (output truncated)"
-		}
-		sb.WriteString(output)
+		sb.WriteString(stdout.String("... (output truncated)"))
 	}
 
 	// Add stderr if present
 	if stderr.Len() > 0 {
-		stderrOutput := stderr.String()
-		if len(stderrOutput) > maxOutputSize {
-			stderrOutput = stderrOutput[:maxOutputSize] + "\n... (stderr truncated)"
-		}
 		if sb.Len() > 0 {
 			sb.WriteString("\n")
 		}
 		sb.WriteString("stderr:\n")
-		sb.WriteString(stderrOutput)
+		sb.WriteString(stderr.String("... (stderr truncated)"))
 	}
 
 	// Handle errors

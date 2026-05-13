@@ -39,6 +39,18 @@ const (
 	// charsPerToken is a rough estimate of characters per token.
 	// TODO: Estimate tokens more accurately using tokenizer if available
 	charsPerToken = 4
+
+	// requestToolContentTokenLimit caps each tool message when building a chat
+	// request so old tool results cannot keep exhausting context.
+	requestToolContentTokenLimit = 2000
+
+	// requestToolHistoryTokenLimit caps total tool-message content sent in one
+	// request, prioritizing the newest tool results.
+	requestToolHistoryTokenLimit = 6000
+
+	// planReminderTokenLimit caps the transient plan reminder injected into the
+	// request. The underlying plan state is unchanged.
+	planReminderTokenLimit = 2000
 )
 
 // isLocalModel checks if the model is running locally (not a cloud model).
@@ -77,6 +89,10 @@ func cloudStatusDisabled(ctx context.Context, client *api.Client) (disabled bool
 	return status.Cloud.Disabled, true
 }
 
+var requestToolApproval = func(approval *agent.ApprovalManager, toolName string, args map[string]any, options agent.ApprovalPromptOptions) (agent.ApprovalResult, error) {
+	return approval.RequestApproval(toolName, args, options)
+}
+
 // truncateToolOutput truncates tool output to prevent context overflow.
 // Uses a smaller limit (4k tokens) for local models, larger (10k) for cloud/remote.
 func truncateToolOutput(output, modelName string) string {
@@ -87,11 +103,20 @@ func truncateToolOutput(output, modelName string) string {
 		tokenLimit = defaultTokenLimit
 	}
 
+	return truncateTextForTokenLimit(output, tokenLimit, "\n... (output truncated)")
+}
+
+func truncateTextForTokenLimit(content string, tokenLimit int, marker string) string {
 	maxChars := tokenLimit * charsPerToken
-	if len(output) > maxChars {
-		return output[:maxChars] + "\n... (output truncated)"
+	if len(content) <= maxChars {
+		return content
 	}
-	return output
+
+	limit := maxChars - len(marker)
+	if limit < 0 {
+		limit = 0
+	}
+	return truncateUTF8(content, limit) + marker
 }
 
 // waitForOllamaSignin shows the signin URL and polls until authentication completes.
@@ -153,10 +178,11 @@ type RunOptions struct {
 	Verbose      bool
 
 	// Agent fields (managed externally for session persistence)
-	Tools    *tools.Registry
-	Approval *agent.ApprovalManager
+	Tools       *tools.Registry
+	Approval    *agent.ApprovalManager
+	MessagesOut *[]api.Message
 
-	// YoloMode skips all tool approval prompts
+	// YoloMode skips tool approval prompts except plan review.
 	YoloMode bool
 }
 
@@ -205,12 +231,15 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 	messages := opts.Messages
 
 	fn := func(response api.ChatResponse) error {
+		traceToolLoopf("chunk role=%q contentLen=%d thinkingLen=%d toolCalls=%s done=%v doneReason=%q contentPreview=%q", response.Message.Role, len(response.Message.Content), len(response.Message.Thinking), traceToolCallNames(response.Message.ToolCalls), response.Done, response.DoneReason, tracePreview(response.Message.Content, 80))
 		if response.Message.Content != "" || !opts.HideThinking {
 			p.StopAndClear()
 		}
 
 		latest = response
-		role = response.Message.Role
+		if response.Message.Role != "" {
+			role = response.Message.Role
+		}
 		if response.Message.Thinking != "" && !opts.HideThinking {
 			if !thinkTagOpened {
 				fmt.Print(thinkingOutputOpeningText(false))
@@ -257,10 +286,14 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 	}
 
 	// Agentic loop: continue until no more tool calls
+	iteration := 0
 	for {
+		iteration++
+		requestMessages := messagesForRequest(messages, toolRegistry, opts.Model)
+		traceToolLoopf("request iteration=%d messages=%s", iteration, traceMessagesSummary(requestMessages))
 		req := &api.ChatRequest{
 			Model:    opts.Model,
-			Messages: messages,
+			Messages: requestMessages,
 			Format:   json.RawMessage(opts.Format),
 			Options:  opts.Options,
 			Think:    opts.Think,
@@ -271,6 +304,7 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 			apiTools := toolRegistry.Tools()
 			if len(apiTools) > 0 {
 				req.Tools = apiTools
+				traceToolLoopf("request iteration=%d tools=%s", iteration, traceToolNames(apiTools))
 			}
 		}
 
@@ -279,6 +313,7 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 		}
 
 		if err := client.Chat(cancelCtx, req, fn); err != nil {
+			traceToolLoopf("chat error iteration=%d err=%v", iteration, err)
 			if errors.Is(err, context.Canceled) {
 				return nil, nil
 			}
@@ -310,7 +345,7 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 					return nil, fmt.Errorf("too many consecutive server errors: %s", statusErr.ErrorMessage)
 				}
 
-				fmt.Fprintf(os.Stderr, "\033[1mwarning:\033[0m server error (attempt %d/3): %s\n", consecutiveErrors, statusErr.ErrorMessage)
+				fmt.Fprintf(os.Stderr, "\033[31;1mwarning:\033[0m server error (attempt %d/3): %s\n", consecutiveErrors, statusErr.ErrorMessage)
 
 				// Include both the model's response and the error so it can learn
 				assistantContent := fullResponse.String()
@@ -346,14 +381,17 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 
 		// Reset consecutive error counter on success
 		consecutiveErrors = 0
+		traceToolLoopf("chat complete iteration=%d pendingToolCalls=%s assistantRole=%q contentLen=%d thinkingLen=%d", iteration, traceToolCallNames(pendingToolCalls), role, fullResponse.Len(), thinkingContent.Len())
 
 		// If no tool calls, we're done
 		if len(pendingToolCalls) == 0 || toolRegistry == nil {
+			traceToolLoopf("stop iteration=%d reason=no-pending-tool-calls-or-registry", iteration)
 			break
 		}
 
 		// Execute tool calls and continue the conversation
 		fmt.Fprintf(os.Stderr, "\n")
+		ensureDisplayResponseLineBreak(os.Stdout, state)
 
 		// Add assistant's tool call message to history
 		assistantMsg := api.Message{
@@ -363,53 +401,37 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 			ToolCalls: pendingToolCalls,
 		}
 		messages = append(messages, assistantMsg)
+		traceToolLoopf("history appended assistant tool-call message messages=%s", traceMessagesSummary(messages))
 
 		// Execute each tool call and collect results
 		var toolResults []api.Message
 		for _, call := range pendingToolCalls {
 			toolName := call.Function.Name
 			args := call.Function.Arguments.ToMap()
+			traceToolLoopf("tool start iteration=%d name=%s id=%s args=%s", iteration, toolName, call.ID, traceToolArgs(args))
 
-			// For bash commands, check denylist first
-			skipApproval := false
+			alwaysReview := toolName == "plan"
+			promptOptions := agent.ApprovalPromptOptions{}
 			if toolName == "bash" {
 				if cmd, ok := args["command"].(string); ok {
-					// Check if command is denied (dangerous pattern)
-					if denied, pattern := agent.IsDenied(cmd); denied {
-						fmt.Fprintf(os.Stderr, "\033[1mblocked:\033[0m %s\n", formatToolShort(toolName, args))
-						fmt.Fprintf(os.Stderr, "  matches dangerous pattern: %s\n", pattern)
-						toolResults = append(toolResults, api.Message{
-							Role:       "tool",
-							Content:    agent.FormatDeniedResult(cmd, pattern),
-							ToolCallID: call.ID,
-						})
-						continue
-					}
-
-					// Check if command is auto-allowed (safe command)
-					// TODO(parthsareen): re-enable with tighter scoped allowlist
-					// if agent.IsAutoAllowed(cmd) {
-					// 	fmt.Fprintf(os.Stderr, "\033[1mauto-allowed:\033[0m %s\n", formatToolShort(toolName, args))
-					// 	skipApproval = true
-					// }
+					promptOptions = agent.BuildBashApprovalOptions(cmd)
 				}
+			} else if toolName == "edit" {
+				promptOptions = agent.BuildEditApprovalOptions(args)
+			} else if toolName == "plan" {
+				promptOptions = agent.BuildPlanApprovalOptions(args)
 			}
 
 			// Check approval (uses prefix matching for bash commands)
-			// In yolo mode, skip all approval prompts
-			if opts.YoloMode {
-				if !skipApproval {
-					fmt.Fprintf(os.Stderr, "\033[1mrunning:\033[0m %s\n", formatToolShort(toolName, args))
-				}
-			} else if !skipApproval && !approval.IsAllowed(toolName, args) {
-				result, err := approval.RequestApproval(toolName, args)
+			// In yolo mode, skip approval prompts except for plan updates.
+			if opts.YoloMode && !alwaysReview {
+				fmt.Fprintf(os.Stderr, "\033[1mrunning:\033[0m %s\n", formatToolShort(toolName, args))
+			} else if alwaysReview || !approval.IsAllowed(toolName, args) {
+				result, err := requestToolApproval(approval, toolName, args, promptOptions)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error requesting approval: %v\n", err)
-					toolResults = append(toolResults, api.Message{
-						Role:       "tool",
-						Content:    fmt.Sprintf("Error: %v", err),
-						ToolCallID: call.ID,
-					})
+					traceToolLoopf("tool approval error name=%s id=%s err=%v", toolName, call.ID, err)
+					toolResults = append(toolResults, toolResultMessage(call, fmt.Sprintf("Error: %v", err)))
 					continue
 				}
 
@@ -418,16 +440,15 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 
 				switch result.Decision {
 				case agent.ApprovalDeny:
-					toolResults = append(toolResults, api.Message{
-						Role:       "tool",
-						Content:    agent.FormatDenyResult(toolName, result.DenyReason),
-						ToolCallID: call.ID,
-					})
+					traceToolLoopf("tool denied name=%s id=%s reason=%q", toolName, call.ID, result.DenyReason)
+					toolResults = append(toolResults, toolResultMessage(call, agent.FormatDenyResult(toolName, result.DenyReason)))
 					continue
 				case agent.ApprovalAlways:
-					approval.AddToAllowlist(toolName, args)
+					if !alwaysReview {
+						approval.AddToAllowlist(toolName, args)
+					}
 				}
-			} else if !skipApproval {
+			} else {
 				// Already allowed - show running indicator
 				fmt.Fprintf(os.Stderr, "\033[1mrunning:\033[0m %s\n", formatToolShort(toolName, args))
 			}
@@ -453,37 +474,24 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 					}
 				}
 				fmt.Fprintf(os.Stderr, "\033[1merror:\033[0m %v\n", err)
-				toolResults = append(toolResults, api.Message{
-					Role:       "tool",
-					Content:    fmt.Sprintf("Error: %v", err),
-					ToolCallID: call.ID,
-				})
+				traceToolLoopf("tool error name=%s id=%s err=%v", toolName, call.ID, err)
+				toolResults = append(toolResults, toolResultMessage(call, fmt.Sprintf("Error: %v", err)))
 				continue
 			}
 		toolSuccess:
 
-			// Display tool output (truncated for display)
-			if toolResult != "" {
-				output := toolResult
-				if len(output) > 300 {
-					output = output[:300] + "... (truncated)"
-				}
-				// Show result in grey, indented
-				fmt.Fprintf(os.Stderr, "\033[90m  %s\033[0m\n", strings.ReplaceAll(output, "\n", "\n  "))
-			}
+			renderToolOutput(os.Stdout, toolResult)
+			traceToolLoopf("tool success name=%s id=%s resultLen=%d", toolName, call.ID, len(toolResult))
 
 			// Truncate output to prevent context overflow
 			toolResultForLLM := truncateToolOutput(toolResult, opts.Model)
 
-			toolResults = append(toolResults, api.Message{
-				Role:       "tool",
-				Content:    toolResultForLLM,
-				ToolCallID: call.ID,
-			})
+			toolResults = append(toolResults, toolResultMessage(call, toolResultForLLM))
 		}
 
 		// Add tool results to message history
 		messages = append(messages, toolResults...)
+		traceToolLoopf("history appended tool results messages=%s", traceMessagesSummary(messages))
 
 		fmt.Fprintf(os.Stderr, "\n")
 
@@ -510,7 +518,13 @@ func Chat(ctx context.Context, opts RunOptions) (*api.Message, error) {
 		latest.Summary()
 	}
 
-	return &api.Message{Role: role, Thinking: thinkingContent.String(), Content: fullResponse.String()}, nil
+	assistant := api.Message{Role: role, Thinking: thinkingContent.String(), Content: fullResponse.String()}
+	if opts.MessagesOut != nil {
+		*opts.MessagesOut = messagesWithFinalAssistant(messages, assistant)
+		traceToolLoopf("messages out=%s", traceMessagesSummary(*opts.MessagesOut))
+	}
+
+	return &assistant, nil
 }
 
 // truncateUTF8 safely truncates a string to at most limit runes, adding "..." if truncated.
@@ -530,7 +544,7 @@ func formatToolShort(toolName string, args map[string]any) string {
 	displayName := agent.ToolDisplayName(toolName)
 	if toolName == "bash" {
 		if cmd, ok := args["command"].(string); ok {
-			return fmt.Sprintf("%s: %s", displayName, truncateUTF8(cmd, 50))
+			return fmt.Sprintf("%s: %s", displayName, truncateUTF8(cmd, 200))
 		}
 	}
 	if toolName == "web_search" {
@@ -538,7 +552,206 @@ func formatToolShort(toolName string, args map[string]any) string {
 			return fmt.Sprintf("%s: %s", displayName, truncateUTF8(query, 50))
 		}
 	}
+	if toolName == "edit" {
+		if filePath, ok := args["filePath"].(string); ok {
+			return fmt.Sprintf("%s: %s", displayName, truncateUTF8(filePath, 80))
+		}
+	}
+	if toolName == "plan" {
+		if done, ok := args["done"].(bool); ok && done {
+			return fmt.Sprintf("%s: done", displayName)
+		}
+		if tasks, ok := args["tasks"].([]any); ok && len(tasks) > 0 {
+			if task, ok := tasks[0].(map[string]any); ok {
+				if title, ok := task["title"].(string); ok {
+					return fmt.Sprintf("%s: %s", displayName, truncateUTF8(title, 80))
+				}
+			}
+			if title, ok := tasks[0].(string); ok {
+				return fmt.Sprintf("%s: %s", displayName, truncateUTF8(title, 80))
+			}
+		}
+	}
 	return displayName
+}
+
+func messagesForRequest(messages []api.Message, registry *tools.Registry, modelName string) []api.Message {
+	requestMessages := sanitizeToolMessagesForRequest(messages, modelName)
+	requestMessages = messagesWithPlanReminder(requestMessages, registry)
+	if len(requestMessages) == 0 || requestMessages[len(requestMessages)-1].Role != "tool" {
+		return requestMessages
+	}
+
+	withContinuation := append([]api.Message(nil), requestMessages...)
+	withContinuation = append(withContinuation, api.Message{
+		Role:    "user",
+		Content: "Continue the original user request using the tool result above. Do not mention this instruction.",
+	})
+	return withContinuation
+}
+
+func sanitizeToolMessagesForRequest(messages []api.Message, modelName string) []api.Message {
+	withToolCaps := append([]api.Message(nil), messages...)
+	perMessageTokenLimit := requestToolContentTokenLimit
+	if !isLocalModel(modelName) || !isLocalServer() {
+		perMessageTokenLimit = requestToolContentTokenLimit * 2
+	}
+	remaining := requestToolHistoryTokenLimit * charsPerToken
+
+	for i := len(withToolCaps) - 1; i >= 0; i-- {
+		if withToolCaps[i].Role != "tool" || withToolCaps[i].Content == "" {
+			continue
+		}
+
+		content := truncateTextForTokenLimit(withToolCaps[i].Content, perMessageTokenLimit, "\n... (tool output truncated for request)")
+		if remaining <= 0 {
+			content = "[older tool result omitted to keep request within context budget]"
+		} else if len(content) > remaining {
+			content = truncateTextForCharLimit(content, remaining, "\n... (tool output truncated for request budget)")
+		}
+
+		withToolCaps[i].Content = content
+		remaining -= len(content)
+	}
+
+	return withToolCaps
+}
+
+func truncateTextForCharLimit(content string, maxChars int, marker string) string {
+	if maxChars <= 0 {
+		return ""
+	}
+	if len(content) <= maxChars {
+		return content
+	}
+
+	limit := maxChars - len(marker)
+	if limit < 0 {
+		limit = maxChars
+		marker = ""
+	}
+	return truncateUTF8(content, limit) + marker
+}
+
+func messagesWithPlanReminder(messages []api.Message, registry *tools.Registry) []api.Message {
+	if registry == nil {
+		return messages
+	}
+
+	planContent := registry.PlanContent()
+	if planContent == "" {
+		return messages
+	}
+	planContent = truncateTextForTokenLimit(planContent, planReminderTokenLimit, "\n... (plan content truncated for request)")
+
+	withReminder := append([]api.Message(nil), messages...)
+	if len(withReminder) > 0 && withReminder[0].Role == "system" {
+		withReminder[0].Content = strings.TrimRight(withReminder[0].Content, "\n") + "\n\n" + planContent
+		return withReminder
+	}
+
+	withReminder = append([]api.Message{{Role: "system", Content: planContent}}, withReminder...)
+	return withReminder
+}
+
+func toolResultMessage(call api.ToolCall, content string) api.Message {
+	return api.Message{
+		Role:       "tool",
+		Content:    content,
+		ToolName:   call.Function.Name,
+		ToolCallID: call.ID,
+	}
+}
+
+func messagesWithFinalAssistant(messages []api.Message, assistant api.Message) []api.Message {
+	return append(append([]api.Message(nil), messages...), assistant)
+}
+
+func traceToolLoopf(format string, args ...any) {
+	if os.Getenv("OLLAMA_AGENT_TRACE_TOOLS") == "" {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "[tool-trace] "+format+"\n", args...)
+}
+
+func traceMessagesSummary(messages []api.Message) string {
+	if len(messages) == 0 {
+		return "[]"
+	}
+
+	parts := make([]string, 0, len(messages))
+	for i, message := range messages {
+		part := fmt.Sprintf("%d:%s", i, message.Role)
+		if message.Content != "" {
+			part += fmt.Sprintf("(content=%d preview=%q)", len(message.Content), tracePreview(message.Content, 48))
+		}
+		if message.Thinking != "" {
+			part += fmt.Sprintf("(thinking=%d)", len(message.Thinking))
+		}
+		if len(message.ToolCalls) > 0 {
+			part += fmt.Sprintf("(toolCalls=%s)", traceToolCallNames(message.ToolCalls))
+		}
+		if message.ToolName != "" {
+			part += fmt.Sprintf("(toolName=%s)", message.ToolName)
+		}
+		if message.ToolCallID != "" {
+			part += fmt.Sprintf("(toolCallID=%s)", message.ToolCallID)
+		}
+		parts = append(parts, part)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func traceToolNames(apiTools api.Tools) string {
+	if len(apiTools) == 0 {
+		return "[]"
+	}
+
+	names := make([]string, 0, len(apiTools))
+	for _, tool := range apiTools {
+		names = append(names, tool.Function.Name)
+	}
+	return "[" + strings.Join(names, ",") + "]"
+}
+
+func traceToolCallNames(toolCalls []api.ToolCall) string {
+	if len(toolCalls) == 0 {
+		return "[]"
+	}
+
+	names := make([]string, 0, len(toolCalls))
+	for _, call := range toolCalls {
+		label := call.Function.Name
+		if call.ID != "" {
+			label += "#" + call.ID
+		}
+		names = append(names, label)
+	}
+	return "[" + strings.Join(names, ",") + "]"
+}
+
+func traceToolArgs(args map[string]any) string {
+	if len(args) == 0 {
+		return "{}"
+	}
+
+	b, err := json.Marshal(args)
+	if err != nil {
+		return "<unmarshalable>"
+	}
+	return tracePreview(string(b), 240)
+}
+
+func tracePreview(s string, limit int) string {
+	s = strings.ReplaceAll(s, "\n", "\\n")
+	s = strings.ReplaceAll(s, "\r", "\\r")
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	if limit <= 3 {
+		return s[:limit]
+	}
+	return s[:limit-3] + "..."
 }
 
 // Helper types and functions for display
@@ -546,6 +759,32 @@ func formatToolShort(toolName string, args map[string]any) string {
 type displayResponseState struct {
 	lineLength int
 	wordBuffer string
+}
+
+func ensureDisplayResponseLineBreak(w io.Writer, state *displayResponseState) {
+	if state == nil {
+		return
+	}
+	if state.lineLength == 0 && state.wordBuffer == "" {
+		return
+	}
+
+	fmt.Fprintln(w)
+	state.lineLength = 0
+	state.wordBuffer = ""
+}
+
+func renderToolOutput(w io.Writer, toolResult string) {
+	if toolResult == "" {
+		return
+	}
+
+	output := toolResult
+	if len(output) > 1000 {
+		output = output[:1000] + "... (truncated)"
+	}
+
+	fmt.Fprintf(w, "\033[90m  %s\033[0m\n", strings.ReplaceAll(output, "\n", "\n  "))
 }
 
 func displayResponse(content string, wordWrap bool, state *displayResponseState) {
@@ -660,9 +899,11 @@ func checkModelCapabilities(ctx context.Context, modelName string) (supportsTool
 
 // GenerateInteractive runs an interactive agent session.
 // This is called from cmd.go when --experimental flag is set.
-// If yoloMode is true, all tool approvals are skipped.
+// If yoloMode is true, tool approvals are skipped except plan review.
 // If enableWebsearch is true, the web search tool is registered.
 func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, options map[string]any, think *api.ThinkValue, hideThinking bool, keepAlive *api.Duration, yoloMode bool, enableWebsearch bool) error {
+	traceToolLoopf("enabled model=%s yolo=%v websearch=%v", modelName, yoloMode, enableWebsearch)
+
 	scanner, err := readline.New(readline.Prompt{
 		Prompt:         ">>> ",
 		AltPrompt:      "... ",
@@ -679,7 +920,7 @@ func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, op
 	// Check if model supports tools
 	supportsTools, err := checkModelCapabilities(cmd.Context(), modelName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\033[1mwarning:\033[0m could not check model capabilities: %v\n", err)
+		fmt.Fprintf(os.Stderr, "\033[31;1mwarning:\033[0m could not check model capabilities: %v\n", err)
 		supportsTools = false
 	}
 
@@ -716,7 +957,7 @@ func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, op
 		}
 
 		if yoloMode {
-			fmt.Fprintf(os.Stderr, "\033[1mwarning:\033[0m yolo mode - all tool approvals will be skipped\n")
+			fmt.Fprintf(os.Stderr, "\033[31;1mwarning:\033[0m yolo mode - tool approvals will be skipped except plan review\n")
 		}
 	}
 
@@ -751,6 +992,9 @@ func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, op
 		case strings.HasPrefix(line, "/clear"):
 			messages = []api.Message{}
 			approval.Reset()
+			if toolRegistry != nil {
+				toolRegistry.ResetPlan()
+			}
 			fmt.Println("Cleared session context and tool approvals")
 			continue
 		case strings.HasPrefix(line, "/tools"):
@@ -809,7 +1053,7 @@ func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, op
 					if client, err := api.ClientFromEnvironment(); err == nil {
 						if resp, err := client.Show(cmd.Context(), &api.ShowRequest{Model: modelName}); err == nil {
 							if !slices.Contains(resp.Capabilities, model.CapabilityThinking) {
-								fmt.Fprintf(os.Stderr, "warning: model %q does not support thinking output\n", modelName)
+								fmt.Fprintf(os.Stderr, "\033[31;1mwarning:\033[0m model %q does not support thinking output\n", modelName)
 							}
 						}
 					}
@@ -824,7 +1068,7 @@ func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, op
 					if client, err := api.ClientFromEnvironment(); err == nil {
 						if resp, err := client.Show(cmd.Context(), &api.ShowRequest{Model: modelName}); err == nil {
 							if !slices.Contains(resp.Capabilities, model.CapabilityThinking) {
-								fmt.Fprintf(os.Stderr, "warning: model %q does not support thinking output\n", modelName)
+								fmt.Fprintf(os.Stderr, "\033[31;1mwarning:\033[0m model %q does not support thinking output\n", modelName)
 							}
 						}
 					}
@@ -1019,6 +1263,9 @@ func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, op
 			modelName = newModelName
 			messages = []api.Message{}
 			approval.Reset()
+			if toolRegistry != nil {
+				toolRegistry.ResetPlan()
+			}
 			continue
 		case strings.HasPrefix(line, "/save"):
 			args := strings.Fields(line)
@@ -1060,6 +1307,7 @@ func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, op
 			opts := RunOptions{
 				Model:        modelName,
 				Messages:     messages,
+				MessagesOut:  &messages,
 				WordWrap:     wordWrap,
 				Format:       format,
 				Options:      options,
@@ -1076,7 +1324,7 @@ func GenerateInteractive(cmd *cobra.Command, modelName string, wordWrap bool, op
 			if err != nil {
 				return err
 			}
-			if assistant != nil {
+			if assistant != nil && opts.MessagesOut == nil {
 				messages = append(messages, *assistant)
 			}
 

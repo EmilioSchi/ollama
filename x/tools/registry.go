@@ -23,7 +23,8 @@ type Tool interface {
 
 // Registry manages available tools.
 type Registry struct {
-	tools map[string]Tool
+	tools     map[string]Tool
+	planState *PlanState
 }
 
 // NewRegistry creates a new tool registry.
@@ -52,6 +53,20 @@ func (r *Registry) Has(name string) bool {
 // RegisterBash adds the bash tool to the registry.
 func (r *Registry) RegisterBash() {
 	r.Register(&BashTool{})
+}
+
+// RegisterEdit adds the edit tool to the registry.
+func (r *Registry) RegisterEdit() {
+	r.Register(&EditTool{})
+}
+
+// RegisterPlan adds the plan tool to the registry.
+func (r *Registry) RegisterPlan(state *PlanState) {
+	if state == nil {
+		state = &PlanState{}
+	}
+	r.planState = state
+	r.Register(&PlanTool{State: state})
 }
 
 // RegisterWebSearch adds the web search tool to the registry.
@@ -114,10 +129,28 @@ func (r *Registry) Count() int {
 	return len(r.tools)
 }
 
+// PlanContent returns the current formatted plan, if a plan tool is configured.
+func (r *Registry) PlanContent() string {
+	if r == nil || r.planState == nil || !r.Has("plan") {
+		return ""
+	}
+	return r.planState.Content()
+}
+
+// ResetPlan clears the current plan, if a plan tool is configured.
+func (r *Registry) ResetPlan() {
+	if r == nil || r.planState == nil {
+		return
+	}
+	r.planState.Clear()
+}
+
 // DefaultRegistry creates a registry with all built-in tools.
 // Tools can be disabled via environment variables:
 // - OLLAMA_AGENT_DISABLE_WEBSEARCH=1 disables web_search
 // - OLLAMA_AGENT_DISABLE_BASH=1 disables bash
+// - OLLAMA_AGENT_DISABLE_EDIT=1 disables edit
+// - OLLAMA_AGENT_DISABLE_PLAN=1 disables plan
 func DefaultRegistry() *Registry {
 	r := NewRegistry()
 	// TODO(parthsareen): re-enable web search once it's ready for release
@@ -126,6 +159,12 @@ func DefaultRegistry() *Registry {
 	// }
 	if os.Getenv("OLLAMA_AGENT_DISABLE_BASH") == "" {
 		r.Register(&BashTool{})
+	}
+	if os.Getenv("OLLAMA_AGENT_DISABLE_EDIT") == "" {
+		r.Register(&EditTool{})
+	}
+	if os.Getenv("OLLAMA_AGENT_DISABLE_PLAN") == "" {
+		r.RegisterPlan(nil)
 	}
 	return r
 }

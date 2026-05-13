@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -93,13 +94,23 @@ func TestRegistry_Execute(t *testing.T) {
 func TestDefaultRegistry(t *testing.T) {
 	r := DefaultRegistry()
 
-	if r.Count() != 1 {
-		t.Errorf("expected 1 tool in default registry, got %d", r.Count())
+	if r.Count() != 3 {
+		t.Errorf("expected 3 tools in default registry, got %d", r.Count())
 	}
 
 	_, ok := r.Get("bash")
 	if !ok {
 		t.Error("expected bash tool in default registry")
+	}
+
+	_, ok = r.Get("edit")
+	if !ok {
+		t.Error("expected edit tool in default registry")
+	}
+
+	_, ok = r.Get("plan")
+	if !ok {
+		t.Error("expected plan tool in default registry")
 	}
 }
 
@@ -108,8 +119,8 @@ func TestDefaultRegistry_DisableWebsearch(t *testing.T) {
 
 	r := DefaultRegistry()
 
-	if r.Count() != 1 {
-		t.Errorf("expected 1 tool with websearch disabled, got %d", r.Count())
+	if r.Count() != 3 {
+		t.Errorf("expected 3 tools with websearch disabled, got %d", r.Count())
 	}
 
 	_, ok := r.Get("bash")
@@ -128,19 +139,28 @@ func TestDefaultRegistry_DisableBash(t *testing.T) {
 
 	r := DefaultRegistry()
 
-	if r.Count() != 0 {
-		t.Errorf("expected 0 tools with bash disabled, got %d", r.Count())
+	if r.Count() != 2 {
+		t.Errorf("expected 2 tools with bash disabled, got %d", r.Count())
+	}
+
+	if !r.Has("edit") {
+		t.Error("expected edit tool in registry")
+	}
+	if !r.Has("plan") {
+		t.Error("expected plan tool in registry")
 	}
 }
 
 func TestDefaultRegistry_DisableBoth(t *testing.T) {
 	t.Setenv("OLLAMA_AGENT_DISABLE_WEBSEARCH", "1")
 	t.Setenv("OLLAMA_AGENT_DISABLE_BASH", "1")
+	t.Setenv("OLLAMA_AGENT_DISABLE_EDIT", "1")
+	t.Setenv("OLLAMA_AGENT_DISABLE_PLAN", "1")
 
 	r := DefaultRegistry()
 
 	if r.Count() != 0 {
-		t.Errorf("expected 0 tools with both disabled, got %d", r.Count())
+		t.Errorf("expected 0 tools with all disabled, got %d", r.Count())
 	}
 }
 
@@ -158,6 +178,45 @@ func TestBashTool_Schema(t *testing.T) {
 
 	if _, ok := schema.Parameters.Properties.Get("command"); !ok {
 		t.Error("expected 'command' property in schema")
+	}
+}
+
+func TestBashTool_ExecuteTruncatesLargeStdout(t *testing.T) {
+	tool := &BashTool{}
+
+	result, err := tool.Execute(map[string]any{
+		"command": "printf '%050001d' 0",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !strings.Contains(result, "... (output truncated)") {
+		t.Fatalf("expected truncated stdout marker, got %q", result)
+	}
+	if len(result) > maxOutputSize+len("\n... (output truncated)") {
+		t.Fatalf("expected stdout result to be capped, got length %d", len(result))
+	}
+}
+
+func TestBashTool_ExecuteTruncatesLargeStderr(t *testing.T) {
+	tool := &BashTool{}
+
+	result, err := tool.Execute(map[string]any{
+		"command": "printf '%050001d' 0 >&2; exit 7",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !strings.Contains(result, "... (stderr truncated)") {
+		t.Fatalf("expected truncated stderr marker, got %q", result)
+	}
+	if !strings.Contains(result, "Exit code: 7") {
+		t.Fatalf("expected exit code in result, got %q", result)
+	}
+	if len(result) > len("stderr:\n")+maxOutputSize+len("\n... (stderr truncated)")+len("\n\nExit code: 7") {
+		t.Fatalf("expected stderr result to be capped, got length %d", len(result))
 	}
 }
 
@@ -219,5 +278,40 @@ func TestRegistry_RegisterBash(t *testing.T) {
 
 	if !r.Has("bash") {
 		t.Error("expected bash tool to be registered")
+	}
+}
+
+func TestRegistry_RegisterPlan(t *testing.T) {
+	r := NewRegistry()
+	state := &PlanState{}
+
+	r.RegisterPlan(state)
+	if !r.Has("plan") {
+		t.Fatal("expected plan tool to be registered")
+	}
+
+	state.Add(PlanTask{Title: "Keep track of work"})
+	if !strings.Contains(r.PlanContent(), "1. Keep track of work") {
+		t.Fatalf("expected registry to expose plan content, got %q", r.PlanContent())
+	}
+
+	r.ResetPlan()
+	if got := r.PlanContent(); got != "" {
+		t.Fatalf("expected reset plan to clear content, got %q", got)
+	}
+
+	state.Add(PlanTask{Title: "Hidden task"})
+	r.Unregister("plan")
+	if got := r.PlanContent(); got != "" {
+		t.Fatalf("expected unregistered plan to hide content, got %q", got)
+	}
+}
+
+func TestDefaultRegistry_DisablePlan(t *testing.T) {
+	t.Setenv("OLLAMA_AGENT_DISABLE_PLAN", "1")
+
+	r := DefaultRegistry()
+	if r.Has("plan") {
+		t.Fatal("expected plan tool to be disabled")
 	}
 }
